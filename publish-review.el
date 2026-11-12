@@ -165,7 +165,7 @@
 
 
 ;; ROAM REFS
-;; Create a refs list, similarly to how we create a backlinks list. Create a parse tree filter that appends the list to the page. (we want it just below the title, but we'll figure that out later.)
+;; Create a refs list, similarly to how we create a backlinks list, and put it just below the title (after page meta) so a ref note reads as one before its body starts.
 (defun create-refs-list (node-id)
   (let* ((template
           "${author editor:%etal} (${year issued date}) ${title}, \
@@ -201,19 +201,27 @@ ${url doi pmid pmcid}.")
             node-id))))
     (if refs-list
         (org-element-create
-         'headline '(:title "Refs" :level 2 :raw-value "Refs")
+         'special-block '(:type "page-refs")
+         (org-element-create
+          'paragraph nil
+          (org-element-create
+           'export-snippet '(:back-end "html" :value "<span class=\"page-refs-label\">refs:</span>")))
          (org-element-create
           'plain-list '(:type unordered) refs-list)))))
 
 (defun parse-tree-add-refs (tree _backend info)
-  (org-element-adopt
-   tree (create-refs-list (org-element-property :ID tree))))
+  (when-let ((refs (create-refs-list (org-element-property :ID tree))))
+    (if-let ((first (car (org-element-contents tree))))
+        (org-element-insert-before refs first)
+      (org-element-adopt tree refs)))
+  tree)
 
 
 ;; PARSE TREE FILTERS
 (setq org-export-filter-parse-tree-functions
-      '(parse-tree-add-page-meta
-        parse-tree-add-refs
+;; refs before page-meta: each inserts at the top, so meta ends up above refs
+      '(parse-tree-add-refs
+        parse-tree-add-page-meta
         parse-tree-add-backlinks parse-tree-custom-ids))
 
 
