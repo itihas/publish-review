@@ -166,11 +166,14 @@
 
 ;; ROAM REFS
 ;; Create a refs list, similarly to how we create a backlinks list, and put it just below the title (after page meta) so a ref note reads as one before its body starts.
-(defun create-refs-list (node-id)
-  (let* ((template
-          "${author editor:%etal} (${year issued date}) ${title}, \
+(defvar review-ref-template
+  "${author editor:%etal} (${year issued date}) ${title}, \
 ${journal journaltitle publisher container-title collection-title}, \
-${url doi pmid pmcid}.")
+${url doi pmid pmcid}."
+  "Citar template for a full reference, in the refs list and in citation footnotes.")
+
+(defun create-refs-list (node-id)
+  (let* ((template review-ref-template)
          (refs-list
           (mapcar
            (lambda (n)
@@ -313,32 +316,84 @@ SHOWN is the score rounded down, or \"<1\" when fallow."
 
 
 ;; CITATION PARSING
-;; Registers a citation processor that creates links to notes if I have them. I want it to create links to references that I dump in a generated references section at the bottom of the page if I don't have them. The citation processor needs to cause changes to the parse tree, and I don't know what order they evaluate in, so implementation thereof will be a little bit interesting.
-(defun review-citation-export-citation (citation _style backend info)
+;; Each citation becomes a footnote holding the full reference, plus a link to my note on it if I have one. Textual citations ([cite/t:...]) keep the author in the running text. Citations already inside a footnote can't nest another one, so they render the full reference inline: in parentheses, or for a textual one as the author followed by the rest of the reference in parentheses, so the sentence still reads.
+(defun review-citation-note-link (key info)
+  "Link to the roam note whose ROAM_REFS include citekey KEY, or nil.
+Export collects resolvable ID links before citations are processed, so register
+this one in INFO's `:id-alist' or it exports as broken."
+  (when-let* ((node-id (caar (org-roam-db-query
+                              [:select [node-id] :from refs
+                               :where (and (= type "cite") (= ref $s1))]
+                              key)))
+              (file (car (org-id-find node-id))))
+    (unless (assoc node-id (plist-get info :id-alist))
+      (plist-put info :id-alist
+                 (cons (cons node-id (file-relative-name file))
+                       (plist-get info :id-alist))))
+    (org-element-create
+     'link
+     `(:type "id" :type-explicit-p t :path ,node-id :format "bracket")
+     "my note")))
+
+(defun review-citation-full-entry (key info)
+  "Full reference for citekey KEY, followed by a link to my note if one exists."
+  (let ((entry (org-element-parse-secondary-string
+                ;; drop the template's final period; the caller punctuates
+                (string-remove-suffix
+                 "." (citar-format--entry review-ref-template key))
+                '(link)))
+        (note (review-citation-note-link key info)))
+    (if note
+        (append entry (list " (" note ")"))
+      entry)))
+
+(defun review-citation-author (key)
+  (citar-format--entry "${author editor:%etal}" key))
+
+(defun review-citation-textual-entry (key info)
+  "Author, then the rest of KEY's reference in parentheses, for a textual citation
+that is already inside a footnote and so has to read as a noun phrase."
+  (let* ((field (lambda (f) (string-trim (citar-format--entry f key))))
+         (pieces
+          (seq-remove
+           (lambda (p) (or (null p) (equal p "")))
+           (list (funcall field "${year issued date}")
+                 (let ((title (funcall field "${title}")))
+                   (unless (string-empty-p title)
+                     (org-element-create 'italic nil title)))
+                 (funcall field "${journal journaltitle publisher container-title collection-title}")
+                 (let ((url (funcall field "${url doi pmid pmcid}")))
+                   (unless (string-empty-p url)
+                     (org-element-parse-secondary-string url '(link))))
+                 (review-citation-note-link key info)))))
+    (org-cite-concat
+     (review-citation-author key) " ("
+     (org-cite-mapconcat #'identity pieces ", ")
+     ")")))
+
+(defun review-citation-export-citation (citation style _backend info)
   "Export CITATION object.
 STYLE is the expected citation style, as a pair of strings or nil.  INFO is the
 export communication channel, as a property list."
-  (org-cite-mapconcat
-   (lambda (ref)
-     (let* ((fmtd
-             (org-cite-concat
-              "("
-              (or (org-cite-basic--get-author ref info) "??") " "
-              (or (org-cite-basic--get-year ref info) "????") ")"))
-            (links
-             (org-roam-db-query
-              [:select [node-id] :from refs :where (= ref $s1)] ref)))
-       (if links
-           (org-element-create
-            'link
-            `(:type
-              "id"
-              :type-explicit-p t
-              :path ,(caar links)
-              :format "bracket")
-            fmtd)
-         (org-element-interpret-data fmtd))))
-   (org-cite-get-references citation t) ", "))
+  (let* ((keys (org-cite-get-references citation t))
+         (textual (member (car style) '("text" "t")))
+         (full (org-cite-mapconcat (lambda (key) (review-citation-full-entry key info)) keys "; ")))
+    (if (org-cite-inside-footnote-p citation)
+        (if textual
+            (org-cite-mapconcat (lambda (key) (review-citation-textual-entry key info)) keys "; ")
+          (org-cite-concat "(" full ")"))
+      (let* ((previous (org-export-get-previous-element citation info))
+             ;; wrapping eats the blank before the citation; a textual one needs it back
+             (blank (if (stringp previous)
+                        (string-match-p "[ \t\n]\\'" previous)
+                      (> (or (org-element-post-blank previous) 0) 0)))
+             (footnote (org-cite-wrap-citation citation info)))
+        (when textual
+          (org-element-insert-before
+           (concat (and blank " ")
+                   (mapconcat #'review-citation-author keys ", "))
+           footnote)))
+      (org-cite-concat full "."))))
 
 (org-cite-register-processor
  'review-citation-processor
