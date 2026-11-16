@@ -401,6 +401,14 @@ export communication channel, as a property list."
 
 (setq org-cite-export-processors '((t review-citation-processor)))
 
+;; /x/ is plain italic (<i>); _x_ is stressed emphasis (<em>, semibold italic in org.css)
+(setq org-html-text-markup-alist
+      '((bold . "<b>%s</b>")
+        (code . "<code>%s</code>")
+        (italic . "<i>%s</i>")
+        (strike-through . "<del>%s</del>")
+        (underline . "<em>%s</em>")
+        (verbatim . "<code>%s</code>")))
 
 ;; PUBLISH PROJECT ALIST
 (setq
