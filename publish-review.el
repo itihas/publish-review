@@ -440,13 +440,16 @@ export communication channel, as a property list."
     :html-postamble
     "<script data-goatcounter=\"https://itihas.goatcounter.com/count\"
         async src=\"//gc.zgo.at/count.js\"></script>
-<script data-isso=\"https://comments.itihas.review/\"
-        data-isso-css-url=\"static/styles/isso.css\"
-        src=\"https://comments.itihas.review/js/embed.min.js\"></script>
-<section id=\"isso-thread\">
-<noscript>Javascript needs to be activated to view comments.</noscript>
-</section>
-")
+"
+;; comments disabled while the isso server is down pending security review
+;;     "<script data-isso=\"https://comments.itihas.review/\"
+;;         data-isso-css-url=\"static/styles/isso.css\"
+;;         src=\"https://comments.itihas.review/js/embed.min.js\"></script>
+;; <section id=\"isso-thread\">
+;; <noscript>Javascript needs to be activated to view comments.</noscript>
+;; </section>
+;; "
+    )
    ("static"
     :base-directory ,(file-name-concat org-directory "public/static")
     :publishing-directory ,(file-name-concat org-directory "out/static")
