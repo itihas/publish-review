@@ -286,9 +286,10 @@ SHOWN is the score rounded down, or \"<1\" when fallow."
              (format "<span class=\"page-tags\">tags: %s</span>\n"
                      (mapconcat
                       (lambda (tag)
-                        (let ((tag (org-html-encode-plain-text tag)))
-                          (format "<span class=\"tag\"><span class=\"%s\">%s</span></span>"
-                                  tag tag)))
+                        (let ((href (concat (tag-page-name tag) ".html"))
+                              (tag (org-html-encode-plain-text tag)))
+                          (format "<a class=\"tag\" href=\"%s\"><span class=\"%s\">%s</span></a>"
+                                  href tag tag)))
                       tags " ")))
            (when stamps
              (format "<span class=\"page-mtimes\">updated: %s</span>\n"
@@ -410,6 +411,57 @@ export communication channel, as a property list."
         (underline . "<em>%s</em>")
         (verbatim . "<code>%s</code>")))
 
+;; TAG PAGES
+;; One page per filetag listing the public notes that carry it, plus a tags.html overview; the tags in page meta link to them. Generated as org into the build directory and published flat next to the notes, so links between them are bare filenames. Only notes directly in public/ count, so private notes never show up.
+(defun tag-page-name (tag)
+  "Base filename of TAG's index page, safe as both a filename and an href."
+  (concat "tag-" (replace-regexp-in-string "%" "-" (url-hexify-string tag))))
+
+(defun public-notes-by-tag ()
+  "Alist of (TAG . ((TITLE . FILE) ...)) for file-level tags on notes in public/, notes sorted by title."
+  (let ((public (file-name-as-directory (file-name-concat org-directory "public")))
+        by-tag)
+    (pcase-dolist (`(,file ,title ,tag)
+                   (org-roam-db-query
+                    [:select [nodes:file nodes:title tags:tag]
+                     :from tags :join nodes :on (= tags:node-id nodes:id)
+                     :where (= nodes:level 0)]))
+      ;; roam keeps the empty tags a stray colon makes, e.g. "::a:b::"; page meta doesn't
+      (when (and (string= (file-name-directory file) public)
+                 (not (string-empty-p tag)))
+        (if-let ((entry (assoc tag by-tag)))
+            (cl-pushnew (cons title file) (cdr entry) :test #'equal)
+          (push (list tag (cons title file)) by-tag))))
+    (sort (mapcar (lambda (entry)
+                    (cons (car entry)
+                          (sort (cdr entry) (lambda (a b) (string< (downcase (car a)) (downcase (car b)))))))
+                  by-tag)
+          (lambda (a b) (string< (car a) (car b))))))
+
+(defvar tag-pages-directory (file-name-concat build-directory "tag-pages"))
+
+(defun write-tag-pages (_project)
+  (when (file-directory-p tag-pages-directory)
+    (delete-directory tag-pages-directory t))
+  (make-directory tag-pages-directory t)
+  (let ((by-tag (public-notes-by-tag)))
+    (pcase-dolist (`(,tag . ,notes) by-tag)
+      (with-temp-file (file-name-concat tag-pages-directory (concat (tag-page-name tag) ".org"))
+        (insert (format "#+title: Tagged: %s\n\n" tag))
+        (dolist (note notes)
+          (insert "- " (org-link-make-string
+                        (concat "file:" (file-name-nondirectory (cdr note)))
+                        (car note))
+                  "\n"))
+        (insert "\n" (org-link-make-string "file:tags.org" "All tags") "\n")))
+    (with-temp-file (file-name-concat tag-pages-directory "tags.org")
+      (insert "#+title: Tags\n\n")
+      (pcase-dolist (`(,tag . ,notes) by-tag)
+        (insert "- " (org-link-make-string
+                      (concat "file:" (tag-page-name tag) ".org") tag)
+                (format " (%d)\n" (length notes)))))))
+
+
 ;; PUBLISH PROJECT ALIST
 (setq
  itihas-review-publish-project-alist
@@ -472,6 +524,16 @@ export communication channel, as a property list."
     :exclude ".*" ;; To exclude all files...
     :include ("reviewed-feed.org" "featured.org") ;; ... except the feeds.
     :table-of-contents nil)))
+
+;; tag pages publish like notes; keys up front shadow html-export's, since plist-get takes the first
+(setq itihas-review-publish-project-alist
+      (append itihas-review-publish-project-alist
+              `(("tag-pages"
+                 :base-directory ,tag-pages-directory
+                 :preparation-function write-tag-pages
+                 :with-backlinks nil
+                 :auto-sitemap nil
+                 ,@(cdr (assoc "html-export" itihas-review-publish-project-alist))))))
 
 (defun publish-itihas-review ()
   (interactive)
