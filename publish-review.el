@@ -476,3 +476,140 @@ export communication channel, as a property list."
 (defun publish-itihas-review ()
   (interactive)
   (org-publish-projects itihas-review-publish-project-alist))
+
+;; SUBSTACK
+;; A second export of a single note, as markdown that python-substack turns into a Substack draft: footnotes as [^n], math as $...$, links to other public notes as absolute itihas.review URLs (and to private ones as plain text), images copied next to the markdown so the uploader can find them. Page meta, refs and backlinks are site furniture and stay behind.
+(require 'ox-md)
+
+(defvar substack-out-dir nil
+  "Directory the substack export writes post.md and its images into.")
+
+(defun substack-public-url (file &optional anchor)
+  "itihas.review URL of FILE's page, or nil if FILE isn't published."
+  (when (file-in-directory-p file (file-name-concat org-directory "public"))
+    (concat (file-name-as-directory publish-url)
+            (file-name-base file) ".html"
+            (and anchor (concat "#" anchor)))))
+
+(defun substack-md-link (link desc info)
+  (let ((type (org-element-property :type link))
+        (path (org-element-property :path link)))
+    (cond
+     ((string= type "id")
+      (let* ((node (org-roam-node-from-id path))
+             (file (or (and node (org-roam-node-file node))
+                       (car (org-id-find path))))
+             (desc (or desc (and node (org-roam-node-title node)) path))
+             (url (and file
+                       (substack-public-url
+                        file
+                        (and node (> (org-roam-node-level node) 0)
+                             (concat "ID-" path))))))
+        (if url (format "[%s](%s)" desc url) desc)))
+     ((org-export-inline-image-p link org-html-inline-image-rules)
+      (let* ((src (expand-file-name path))
+             (name (file-name-nondirectory src))
+             (caption (org-export-data
+                       (org-export-get-caption (org-export-get-parent-element link))
+                       info)))
+        (make-directory (file-name-concat substack-out-dir "images") t)
+        (copy-file src (file-name-concat substack-out-dir "images" name) t)
+        (format "![%s](images/%s%s)" (or desc "") name
+                (if (org-string-nw-p caption)
+                    (format " \"%s\"" (replace-regexp-in-string "\"" "'" caption))
+                  ""))))
+     (t (org-md-link link desc info)))))
+
+(defun substack-md-latex-fragment (fragment _contents _info)
+  (let ((value (org-element-property :value fragment)))
+    (cond
+     ((string-match "\\`\\\\(\\(\\(?:.\\|\n\\)*\\)\\\\)\\'" value)
+      (format "$%s$" (string-trim (match-string 1 value))))
+     ((string-match "\\`\\\\\\[\\(\\(?:.\\|\n\\)*\\)\\\\]\\'" value)
+      (format "$$%s$$" (string-trim (match-string 1 value))))
+     (t value))))
+
+(defun substack-md-latex-environment (env _contents _info)
+  (format "$$\n%s\n$$" (string-trim (org-element-property :value env))))
+
+(defun substack-md-src-block (block _contents info)
+  (format "```%s\n%s```"
+          (or (org-element-property :language block) "")
+          (org-export-format-code-default block info)))
+
+(defun substack-md-footnote-section (info)
+  (mapconcat
+   (pcase-lambda (`(,n ,_label ,def))
+     (format "[^%d]: %s" n
+             (replace-regexp-in-string
+              "\n\\(.\\)" "\n    \\1"
+              (org-trim (org-export-data def info)))))
+   (org-export-collect-footnote-definitions info)
+   "\n\n"))
+
+(defun substack-md-inner-template (contents info)
+  (let ((url (substack-public-url (plist-get info :input-file)))
+        (footnotes (substack-md-footnote-section info)))
+    (concat
+     (and url (format "Crossposted from [%s](%s)\n\n" url url))
+     contents
+     (and (org-string-nw-p footnotes) (concat "\n\n" footnotes "\n")))))
+
+(org-export-define-derived-backend 'substack-md 'md
+  :translate-alist
+  `((link . substack-md-link)
+    (latex-fragment . substack-md-latex-fragment)
+    (latex-environment . substack-md-latex-environment)
+    (src-block . substack-md-src-block)
+    (entity . ,(lambda (entity _contents _info) (org-element-property :utf-8 entity)))
+    (footnote-reference
+     . ,(lambda (ref _contents info)
+          (format "[^%d]" (org-export-get-footnote-number ref info))))
+    (inner-template . substack-md-inner-template)
+    (template . ,(lambda (contents _info) contents))
+    (italic . ,(lambda (_obj contents _info) (format "*%s*" contents)))
+    (underline . ,(lambda (_obj contents _info) (format "*%s*" contents)))
+    (strike-through . ,(lambda (_obj contents _info) (format "~~%s~~" contents)))
+    (special-block . ,(lambda (_obj contents _info) contents))
+    (export-block
+     . ,(lambda (block _contents _info)
+          (when (member (org-element-property :type block) '("MD" "MARKDOWN"))
+            (org-element-property :value block))))
+    (export-snippet
+     . ,(lambda (snippet _contents _info)
+          (when (member (org-export-snippet-backend snippet) '(md substack))
+            (org-element-property :value snippet))))))
+
+(defun substack-slug (title)
+  "Substack-style post slug for TITLE: lowercase, apostrophes dropped, other runs of non-alphanumerics as hyphens."
+  (string-trim
+   (replace-regexp-in-string
+    "[^a-z0-9]+" "-"
+    (replace-regexp-in-string "['’]" "" (downcase title)))
+   "-+" "-+"))
+
+(defun export-substack-markdown (file out-dir)
+  "Export FILE into OUT-DIR as post.md and its images, with title and subtitle beside it."
+  (let ((substack-out-dir (file-name-as-directory (expand-file-name out-dir)))
+        (org-export-filter-parse-tree-functions nil))
+    (make-directory substack-out-dir t)
+    (with-current-buffer (find-file-noselect (expand-file-name file))
+      (let* ((keywords (org-collect-keywords '("TITLE" "SUBTITLE")))
+             (title (or (cadr (assoc "TITLE" keywords)) (file-name-base file))))
+        (with-temp-file (file-name-concat substack-out-dir "title")
+          (insert title))
+        (with-temp-file (file-name-concat substack-out-dir "slug")
+          (insert (substack-slug title)))
+        (with-temp-file (file-name-concat substack-out-dir "subtitle")
+          (insert (or (cadr (assoc "SUBTITLE" keywords)) ""))))
+      (let ((md (org-export-as 'substack-md nil nil nil
+                               '(:md-toplevel-hlevel 2
+                                 :md-headline-style atx
+                                 :with-toc nil
+                                 :with-title nil
+                                 :with-author nil
+                                 :section-numbers nil
+                                 :with-broken-links t
+                                 :with-latex t))))
+        (with-temp-file (file-name-concat substack-out-dir "post.md")
+          (insert md))))))
