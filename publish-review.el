@@ -122,38 +122,29 @@
   tree)
 
 ;; ANCHOR IDS
+;; Headlines get slugs of their titles as ids, so in-page anchors read as words. `org-html--reference' prefers CUSTOM_ID for headlines, so setting it here is enough; a CUSTOM_ID written in the note wins. Links into another note need the same slug, so slugs come from `headline-slugs', which both this filter and `note-anchor' run over a note's exported headlines.
 (defun sluggify (str)
-  (replace-regexp-in-string
-   "[^a-z0-9-]" ""
-   (mapconcat 'identity
-              (cl-remove-if-not
-               'identity
-               (seq-take (split-string (downcase str) " ") 6))
-              "-")))
+  "First six words of STR, lowercased, as an ASCII slug; \"section\" if nothing's left."
+  (let ((words (split-string (downcase (org-link-display-format str)) "[^a-z0-9]+" t)))
+    (if words (string-join (seq-take words 6) "-") "section")))
+
+(defun headline-slugs (headlines)
+  "Alist of (HEADLINE . ANCHOR) for HEADLINES in document order, repeats suffixed -2, -3..."
+  (let ((seen (make-hash-table :test #'equal)))
+    (mapcar
+     (lambda (h)
+       (let* ((anchor (or (org-element-property :CUSTOM_ID h)
+                          (sluggify (org-element-property :raw-value h))))
+              (n (gethash anchor seen 0)))
+         (puthash anchor (1+ n) seen)
+         (cons h (if (> n 0) (format "%s-%d" anchor (1+ n)) anchor))))
+     headlines)))
 
 (defun parse-tree-custom-ids (tree _backend info)
-  ""
-  "adds the `CUSTOM_ID` attribute to all headlines and inlinetasks in org, so that when `org-html--reference` is called, it has an existing ID to use instead of generating a new one every time. Because of `org-9.7.35/ox-html.el#L3342`, the only option for this at present is ID-<org-id> unless I want to advise `org-html-link`. And I don't."
-  ""
-  (org-element-map
-   tree org-element-all-elements
-   (lambda (n)
-     (cond
-      ((org-element-type-p
-        n
-        '(headline
-          inlinetask
-          quote-block
-          example-block
-          inline-src-block
-          paragraph))
-       (when-let ((id
-                   (or (org-element-property :ID n)
-                       (org-element-property :raw-value n))))
-         (ignore				;discard the returned value
-           (org-element-put-property
-            n
-            :CUSTOM_ID (concat "ID-" id)))))))))
+  (pcase-dolist (`(,h . ,anchor)
+                 (headline-slugs (org-element-map tree '(headline inlinetask) #'identity info)))
+    (org-element-put-property h :CUSTOM_ID anchor))
+  tree)
 
 ;; PROPERTY DRAWER PARSING
 ;; Current approach to this is to change how the drawer itself is parsed, and use a drawer parsing funciton to parse the property drawer by creating a derived backend. I think I'm better off instead creating another parse tree filter to look at the properties and create the HTML elements I want more directly -- in some cases as snippets, but notably I want to turn citekeys that appear in `ROAM_REFS` into references, for which citar is probably best.
@@ -264,7 +255,7 @@ SHOWN is the score rounded down, or \"<1\" when fallow."
     (if (cdr labels) (car (last labels 2)) host)))
 
 (defun create-page-meta (tree info)
-  (let ((tags (plist-get info :filetags))
+  (let ((tags (seq-remove #'string-empty-p (plist-get info :filetags)))
         (stamps (mtime-timestamps (org-element-property :MTIME tree)))
         ;; only notes (with an ID) get a stage, so generated pages like the sitemap don't
         (stage (and (org-element-property :ID tree)
@@ -286,7 +277,7 @@ SHOWN is the score rounded down, or \"<1\" when fallow."
              (format "<span class=\"page-tags\">tags: %s</span>\n"
                      (mapconcat
                       (lambda (tag)
-                        (let ((href (concat (tag-page-name tag) ".html"))
+                        (let ((href (tag-page-name tag))
                               (tag (org-html-encode-plain-text tag)))
                           (format "<a class=\"tag\" href=\"%s\"><span class=\"%s\">%s</span></a>"
                                   href tag tag)))
@@ -426,7 +417,7 @@ export communication channel, as a property list."
                     [:select [nodes:file nodes:title tags:tag]
                      :from tags :join nodes :on (= tags:node-id nodes:id)
                      :where (= nodes:level 0)]))
-      ;; roam keeps the empty tags a stray colon makes, e.g. "::a:b::"; page meta doesn't
+      ;; a stray colon in filetags, as in ::a:b::, makes empty tags
       (when (and (string= (file-name-directory file) public)
                  (not (string-empty-p tag)))
         (if-let ((entry (assoc tag by-tag)))
@@ -462,6 +453,68 @@ export communication channel, as a property list."
                 (format " (%d)\n" (length notes)))))))
 
 
+;; LINKS
+;; Links between notes are bare page names, with a fragment only when they point
+;; into a note; GitHub Pages serves foo.html at /foo. ox-html would add a #ID-<uuid>
+;; fragment to every ID link, so ID links to other notes are rebuilt here. The rest
+;; go to ox-html, where the project's empty :html-extension makes .org links lose
+;; the extension (`review-html-publish' still writes .html files). Links to notes
+;; that aren't published become their text.
+(defun public-note-p (file)
+  (string= (file-name-directory (expand-file-name file))
+           (file-name-as-directory (file-name-concat org-directory "public"))))
+
+(defun exported-headlines (file)
+  "Headlines of FILE that export keeps, in order: not commented, not under a noexport tag."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (let ((org-inhibit-startup t)) (delay-mode-hooks (org-mode)))
+    (org-element-map (org-element-parse-buffer 'headline) 'headline
+      (lambda (h)
+        (unless (seq-some (lambda (a)
+                            (or (org-element-property :commentedp a)
+                                (member "noexport" (org-element-property :tags a))))
+                          (org-element-lineage h nil t))
+          h)))))
+
+(defvar note-anchors (make-hash-table :test #'equal)
+  "FILE -> alist of (ID . ANCHOR) for its headlines, built on first use.")
+
+(defun note-anchor (id file)
+  "Anchor of the headline with ID in FILE, or nil when ID is the file's own."
+  (cdr (assoc id (with-memoization (gethash file note-anchors)
+                   (delq nil
+                         (mapcar (pcase-lambda (`(,h . ,anchor))
+                                   (when-let ((hid (org-element-property :ID h)))
+                                     (cons hid anchor)))
+                                 (headline-slugs (exported-headlines file))))))))
+
+(defun review-html-link (link desc info)
+  (let ((id (org-element-property :path link)))
+    (if (and (string= (org-element-property :type link) "id")
+             (stringp (org-export-resolve-id-link link info)))
+        ;; an ID in another note (or this note's own file-level ID)
+        (let* ((file (car (org-id-find id)))
+               (desc (or desc
+                         (when-let ((node (org-roam-node-from-id id)))
+                           (org-html-encode-plain-text (org-roam-node-title node)))
+                         id)))
+          (if (not (and file (public-note-p file)))
+              desc
+            (let ((anchor (note-anchor id file)))
+              (format "<a href=\"%s%s\">%s</a>"
+                      (org-html-encode-plain-text (file-name-base file))
+                      (if anchor (concat "#" anchor) "")
+                      desc))))
+      (org-html-link link desc info))))
+
+(org-export-define-derived-backend 'review-html 'html
+  :translate-alist '((link . review-html-link)))
+
+(defun review-html-publish (plist filename pub-dir)
+  (org-publish-org-to 'review-html filename ".html" plist pub-dir))
+
+
 ;; PUBLISH PROJECT ALIST
 (setq
  itihas-review-publish-project-alist
@@ -469,7 +522,8 @@ export communication channel, as a property list."
     :base-directory ,(file-name-concat org-directory "public")
     :publishing-directory ,(file-name-concat org-directory "out")
     :base-extension "org"
-    :publishing-function org-html-publish-to-html
+    :publishing-function review-html-publish
+    :html-extension ""
     :with-author nil
     :with-toc nil
     :section-numbers nil
@@ -487,7 +541,7 @@ export communication channel, as a property list."
 <link rel=\"icon\" type=\"image/x-icon\" href=\"/static/images/favicon.svg\">"
     :html-preamble
     "<div id=\"org-div-home-and-up\">
-<a accesskey=\"a\" href=\"index.html\"> Home </a> | <a accesskey=\"a\" href=\"archive.html\"> Archive </a>
+<a accesskey=\"a\" href=\"./\"> Home </a> | <a accesskey=\"a\" href=\"archive\"> Archive </a>
 </div>"
     :html-postamble
     "<script data-goatcounter=\"https://itihas.goatcounter.com/count\"
