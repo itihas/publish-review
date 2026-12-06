@@ -6,6 +6,10 @@
        (or (getenv "TMPDIR") "/tmp/publish-review-build/")))
 (setq user-emacs-directory build-directory)
 (setq publish-url (or (getenv "PUBLISH_URL") "somewhere"))
+;; full: the whole site, straight from the notebook. index: one context file per
+;; note, saying what its export reads from the rest of the notebook. page: one note,
+;; from the note and its context file alone, with no roam db.
+(setq review-mode (intern (or (getenv "REVIEW_MODE") "full")))
 (use-package
  org
  :demand t
@@ -45,8 +49,7 @@
  ;; (setq org-id-locations-file-relative t)
  (setq org-id-link-to-org-use-id 'create-if-interactive)
  (setq org-link-link-consider-parent-id t)
- (setq org-id-link-use-context t)
- :config (org-id-update-id-locations))
+ (setq org-id-link-use-context t))
 
 (use-package
  org-roam
@@ -62,9 +65,67 @@
         #'org-roam-unlinked-references-section))
  (setq org-roam-verbose t)
  :config
- (org-roam-update-org-id-locations)
- (org-roam-db-sync)
  (require 'org-roam-export))
+
+;; ROAM DB
+;; Syncing the db from scratch parses every note, so start from the notebook's own
+;; org-roam.db: copy it, move its paths to where the notebook is now, and let the
+;; sync reparse only the files whose hashes changed. A db recorded elsewhere, stale
+;; or missing still syncs to the same result, just slower. One with nodes in files
+;; that are gone can't be trusted: if the ID was also in a file that's still there,
+;; that file's hash hasn't changed, so the sync would drop the node with the dead
+;; file and never put it back. That db gets rebuilt from scratch.
+(defun review-roam-db-prefix (db)
+  "Directory DB's paths were recorded under: each path less its longest tail that
+exists under `org-directory', the most common one."
+  (let ((counts (make-hash-table :test #'equal)))
+    (dolist (row (sqlite-select db "select file from files"))
+      (let* ((parts (split-string (read (car row)) "/"))
+             (i 1))
+        (while (and (< i (length parts))
+                    (not (file-exists-p
+                          (expand-file-name (string-join (nthcdr i parts) "/") org-directory))))
+          (setq i (1+ i)))
+        (when (< i (length parts))
+          (cl-incf (gethash (string-join (seq-take parts i) "/") counts 0)))))
+    (car (seq-reduce (lambda (best kv) (if (> (cdr kv) (cdr best)) kv best))
+                     (mapcar (lambda (k) (cons k (gethash k counts)))
+                             (hash-table-keys counts))
+                     '(nil . 0)))))
+
+(defun review-load-roam-db ()
+  (let ((committed (or (getenv "REVIEW_ROAM_DB")
+                       (file-name-concat org-directory "org-roam.db"))))
+    (setq org-roam-db-location (file-name-concat build-directory "org-roam.db"))
+    (when (and (file-exists-p committed)
+               (not (file-equal-p committed org-roam-db-location)))
+      (copy-file committed org-roam-db-location t)
+      (let* ((db (sqlite-open org-roam-db-location))
+             (old (review-roam-db-prefix db))
+             (new (directory-file-name (expand-file-name org-directory))))
+        (when (and old (not (string= old new)))
+          (sqlite-execute db "pragma foreign_keys = off")
+          ;; paths are stored as printed lisp strings, quotes included
+          (dolist (table '("files" "nodes"))
+            (sqlite-execute
+             db (format "update %s set file = ? || substr(file, ?) where substr(file, 1, ?) = ?" table)
+             (list (concat "\"" new "/") (+ 3 (length old)) (+ 2 (length old))
+                   (concat "\"" old "/")))))
+        (let ((dead (seq-remove (lambda (row) (file-exists-p (read (car row))))
+                                (sqlite-select db "select distinct file from nodes"))))
+          (sqlite-close db)
+          (when dead
+            (message "org-roam.db has nodes in %d missing files, e.g. %s; rebuilding it"
+                     (length dead) (read (caar dead)))
+            (delete-file org-roam-db-location))))))
+  (org-roam-db-sync)
+  ;; every ID export resolves is a roam node's, so the db has them all
+  (setq org-id-locations (make-hash-table :test #'equal))
+  (pcase-dolist (`(,id ,file) (org-roam-db-query [:select [id file] :from nodes]))
+    (puthash id file org-id-locations)))
+
+(unless (eq review-mode 'page)
+  (review-load-roam-db))
 
 (use-package org-roam-bibtex :ensure t)
 
@@ -84,6 +145,62 @@
  (setq citar-org-roam-subdir nil)
  (require 'citar-org))
 
+;; LOOKUPS
+;; Everything a note's export reads from the rest of the notebook goes through
+;; these. Page mode answers from the note's context file, which index mode writes
+;; with `review-note-context' from the same functions, so a page needs rebuilding
+;; only when its note or its context changes.
+(defvar review-context nil
+  "In page mode, the alist read from the note's context file.")
+
+(defun review-backlinks (node-id)
+  "(ID TITLE) of each node with an ID link to NODE-ID, by title."
+  (if (eq review-mode 'page)
+      (alist-get 'backlinks review-context)
+    (sort (delete-dups
+           (org-roam-db-query
+            [:select [nodes:id nodes:title] :from links
+             :join nodes :on (= links:source nodes:id)
+             :where (= dest $s1) :and (= type "id")]
+            node-id))
+          (lambda (a b) (if (string= (cadr a) (cadr b))
+                            (string< (car a) (car b))
+                          (string< (cadr a) (cadr b)))))))
+
+(defun review-refs (node-id)
+  "(TYPE REF) of each of NODE-ID's ROAM_REFS."
+  (if (eq review-mode 'page)
+      (alist-get 'refs review-context)
+    (org-roam-db-query [:select [type ref] :from refs :where (= node-id $s1)]
+                       node-id)))
+
+(defun review-cite-note (key)
+  "ID of the note whose ROAM_REFS include citekey KEY, or nil."
+  (if (eq review-mode 'page)
+      (alist-get key (alist-get 'cite-notes review-context) nil nil #'equal)
+    (caar (org-roam-db-query [:select [node-id] :from refs
+                              :where (and (= type "cite") (= ref $s1))]
+                             key))))
+
+(defun review-id-file (id)
+  "File ID is in, or nil."
+  (if (eq review-mode 'page)
+      (when-let ((entry (assoc id (alist-get 'ids review-context))))
+        (expand-file-name (nth 1 entry) org-directory))
+    (org-id-find-id-file id)))
+
+(defun review-id-title (id)
+  (if (eq review-mode 'page)
+      (nth 3 (assoc id (alist-get 'ids review-context)))
+    (when-let ((node (org-roam-node-from-id id)))
+      (org-roam-node-title node))))
+
+(defun review-id-anchor (id file)
+  "Anchor of the headline with ID in FILE, or nil when ID is the file's own."
+  (if (eq review-mode 'page)
+      (nth 2 (assoc id (alist-get 'ids review-context)))
+    (note-anchor id file)))
+
 ;; BACKLINKS
 (defun create-backlinks-list (node-id)
   (let ((backlinks
@@ -100,16 +217,7 @@
                 ,(car n)
                 :format "bracket")
               (cadr n))))
-          (org-roam-db-query
-           [:select
-            [nodes:id nodes:title]
-            :from links
-            :join nodes
-            :on
-            (= links:source nodes:id)
-            :where (= dest $s1)
-            :and (= type "id")]
-           node-id))))
+          (review-backlinks node-id))))
     (org-element-create
      'headline
      '(:title "Backlinks" :level 2 :raw-value "Backlinks")
@@ -187,12 +295,7 @@ ${url doi pmid pmcid}."
                     :format "bracket")))
                 ("cite" (org-element-parse-secondary-string
                   (citar-format--entry template (cadr n)) '(link))))))
-           (org-roam-db-query
-            [:select
-             [type ref]
-             :from refs
-             :where (= node-id $s1)]
-            node-id))))
+           (review-refs node-id))))
     (if refs-list
         (org-element-create
          'special-block '(:type "page-refs")
@@ -313,10 +416,7 @@ SHOWN is the score rounded down, or \"<1\" when fallow."
   "Link to the roam note whose ROAM_REFS include citekey KEY, or nil.
 Export collects resolvable ID links before citations are processed, so register
 this one in INFO's `:id-alist' or it exports as broken."
-  (when-let* ((node-id (caar (org-roam-db-query
-                              [:select [node-id] :from refs
-                               :where (and (= type "cite") (= ref $s1))]
-                              key)))
+  (when-let* ((node-id (review-cite-note key))
               (file (car (org-id-find node-id))))
     (unless (assoc node-id (plist-get info :id-alist))
       (plist-put info :id-alist
@@ -496,12 +596,12 @@ export communication channel, as a property list."
         ;; an ID in another note (or this note's own file-level ID)
         (let* ((file (car (org-id-find id)))
                (desc (or desc
-                         (when-let ((node (org-roam-node-from-id id)))
-                           (org-html-encode-plain-text (org-roam-node-title node)))
+                         (when-let ((title (review-id-title id)))
+                           (org-html-encode-plain-text title))
                          id)))
           (if (not (and file (public-note-p file)))
               desc
-            (let ((anchor (note-anchor id file)))
+            (let ((anchor (review-id-anchor id file)))
               (format "<a href=\"%s%s\">%s</a>"
                       (org-html-encode-plain-text (file-name-base file))
                       (if anchor (concat "#" anchor) "")
@@ -592,6 +692,102 @@ export communication channel, as a property list."
 (defun publish-itihas-review ()
   (interactive)
   (org-publish-projects itihas-review-publish-project-alist))
+;; INCREMENTAL BUILD
+;; The flake builds each note as its own derivation from the note and a context
+;; file, so Nix reuses every page whose inputs didn't change; one index derivation
+;; over the whole notebook writes the contexts and everything that isn't a note.
+(defvar review-bib-entries nil
+  "Citekey -> raw bibtex entry, read on first use.")
+
+(defun review-bib-entry (key)
+  (gethash key (with-memoization review-bib-entries
+                 (let ((table (make-hash-table :test #'equal)))
+                   (when (file-exists-p org-bibtex-file)
+                     ;; by hand: bibtex-mode skips entry types its dialect doesn't know
+                     (with-temp-buffer
+                       (insert-file-contents org-bibtex-file)
+                       (let ((entry "^[ \t]*@\\([[:alpha:]]+\\)[ \t]*[{(][ \t]*\\([^, \t\n]+\\)[ \t]*,")
+                             starts)
+                         (while (re-search-forward entry nil t)
+                           (push (list (match-beginning 0) (match-string-no-properties 2)) starts))
+                         (let ((end (point-max)))
+                           (pcase-dolist (`(,beg ,key) starts)
+                             (puthash key (buffer-substring-no-properties beg end) table)
+                             (setq end beg))))))
+                   table))))
+
+(defun review-note-context (file)
+  "Alist of what exporting FILE reads through the lookups above, plus the bibtex
+entries it cites."
+  (let* ((tree (with-temp-buffer
+                 (insert-file-contents file)
+                 (let ((org-inhibit-startup t)) (delay-mode-hooks (org-mode)))
+                 (org-element-parse-buffer)))
+         (node-id (org-element-property :ID tree))
+         (refs (review-refs node-id))
+         (keys (delete-dups
+                (append (org-element-map tree 'citation-reference
+                          (lambda (r) (substring-no-properties (org-element-property :key r))))
+                        (mapcar #'cadr (seq-filter (lambda (r) (equal (car r) "cite")) refs)))))
+         (cite-notes (delq nil (mapcar (lambda (key)
+                                         (when-let ((id (review-cite-note key)))
+                                           (cons key id)))
+                                       keys)))
+         (ids (delete-dups
+               (append (org-element-map tree 'link
+                         (lambda (l) (when (string= (org-element-property :type l) "id")
+                                       (substring-no-properties (org-element-property :path l)))))
+                       (mapcar #'cdr cite-notes)
+                       (mapcar #'car (review-backlinks node-id))))))
+    `((backlinks . ,(review-backlinks node-id))
+      (refs . ,refs)
+      (cite-notes . ,cite-notes)
+      (ids . ,(delq nil (mapcar (lambda (id)
+                                  (when-let ((file (review-id-file id)))
+                                    (list id (file-relative-name file org-directory)
+                                          (and (public-note-p file) (review-id-anchor id file))
+                                          (review-id-title id))))
+                                ids)))
+      (bib . ,(mapconcat (lambda (key) (or (review-bib-entry key) "")) keys "\n")))))
+
+(defun write-note-contexts (dir)
+  "Write DIR/NOTE.el, the context of each note the html-export project publishes."
+  (make-directory dir t)
+  (let ((print-length nil) (print-level nil) (print-escape-newlines t))
+    (dolist (file (org-publish-get-base-files
+                   (assoc "html-export" itihas-review-publish-project-alist)))
+      (with-temp-file (file-name-concat dir (concat (file-name-base file) ".el"))
+        (prin1 (review-note-context file) (current-buffer))))))
+
+(when (eq review-mode 'page)
+  (setq review-context (with-temp-buffer
+                         (insert-file-contents (getenv "REVIEW_CONTEXT"))
+                         (read (current-buffer))))
+  ;; a lookup that slipped past the context would see an empty db and say nothing
+  (advice-add 'org-roam-db :override
+              (lambda (&rest _) (error "Page mode has no roam db; add the lookup to the context")))
+  ;; ox resolves ID links in other files with `org-id-find', which opens them
+  (advice-add 'org-id-find :override
+              (lambda (id &optional _markerp)
+                (when-let ((file (review-id-file id))) (cons file 1))))
+  ;; where the notebook keeps it, since notes may name it in #+bibliography
+  (make-directory (file-name-directory org-bibtex-file) t)
+  (with-temp-file org-bibtex-file (insert (alist-get 'bib review-context))))
+
+(defun publish-review-page (file)
+  (org-publish-file (expand-file-name file)
+                    (assoc "html-export" itihas-review-publish-project-alist)))
+
+(defun publish-review-furniture ()
+  "Everything but the notes: the archive, tag pages, feeds and static files."
+  (let ((project (assoc "html-export" itihas-review-publish-project-alist)))
+    (org-publish-sitemap project (org-publish-property :sitemap-filename project))
+    (org-publish-file (file-name-concat org-directory "public"
+                                        (org-publish-property :sitemap-filename project))
+                      project))
+  (org-publish-projects
+   (mapcar (lambda (name) (assoc name itihas-review-publish-project-alist))
+           '("tag-pages" "rss-reviewed" "static"))))
 
 ;; SUBSTACK
 ;; A second export of a single note, as markdown that python-substack turns into a Substack draft: footnotes as [^n], math as $...$, links to other public notes as absolute itihas.review URLs (and to private ones as plain text), images copied next to the markdown so the uploader can find them. Page meta, refs and backlinks are site furniture and stay behind.

@@ -46,10 +46,46 @@
               '';
               installPhase = "cp -R out $out";
             };
+          # One derivation per note, from the note and its context alone, so Nix
+          # reuses every page whose note and context are unchanged.
+          notePage = file:
+            let name = lib.removeSuffix ".org" file;
+            in pkgs.stdenv.mkDerivation {
+              name = "page-${lib.strings.sanitizeDerivationName name}";
+              dontUnpack = true;
+              buildInputs = [ self'.packages.buildEmacs ];
+              note = builtins.path {
+                path = self.publishSrc + "/public/${file}";
+                name = "note.org";
+              };
+              # read at eval time, so the page depends on this note's context, not the whole index
+              context = builtins.toFile "context.el"
+                (builtins.unsafeDiscardStringContext
+                  (builtins.readFile "${self'.packages.notebook-index}/contexts/${name}.el"));
+              buildPhase = ''
+                mkdir -p notebook/public
+                cd notebook
+                cp $note public/${lib.escapeShellArg file}
+                export ORGDIR=$PWD REVIEW_MODE=page REVIEW_CONTEXT=$context
+                export PUBLISH_URL=${self.publishUrl}
+                emacs --load ${./publish-review.el} --batch \
+                  --eval ${lib.escapeShellArg ''(publish-review-page "public/${file}")''}
+              '';
+              installPhase = ''
+                mkdir -p $out
+                cp out/*.html $out/
+              '';
+            };
+          # what org-publish-get-base-files finds for html-export
+          noteFiles = builtins.attrNames (lib.filterAttrs
+            (file: type: type == "regular" && builtins.match "[^.].*[.]org" file != null)
+            (builtins.readDir (self.publishSrc + "/public")));
+          pages = lib.genAttrs noteFiles notePage;
           publicNotes = lib.filterAttrs
             (file: type: type == "regular" && builtins.match "[A-Za-z0-9._+-]+[.]org" file != null)
             (builtins.readDir (self.publishSrc + "/public"));
         in {
+          legacyPackages.pages = pages;
           legacyPackages.substack = lib.mapAttrs'
             (file: _: let name = lib.removeSuffix ".org" file;
                       in lib.nameValuePair name (substackPost name))
@@ -131,7 +167,7 @@
               rm -rf /tmp/review
               git clone ${self.publishTarget} /tmp/review --depth=1
               cd /tmp/review
-              ${pkgs.rsync}/bin/rsync --verbose --recursive ${self'.packages.site}/ ./
+              ${pkgs.rsync}/bin/rsync --verbose --recursive --copy-links ${self'.packages.site}/ ./
               chown -R  $USER:users .
               git status
               git config user.email "flake-deploy@localhost"
@@ -141,8 +177,35 @@
               git push
               set +x
             '';
-            site = pkgs.stdenv.mkDerivation {
+            # Contexts for the pages, and every part of the site that isn't a note.
+            notebook-index = pkgs.stdenv.mkDerivation {
+              name = "notebook-index";
+              src = self.publishSrc;
+              buildInputs = [ self'.packages.buildEmacs ];
+              buildPhase = ''
+                mkdir ./out
+                export ORGDIR=$PWD REVIEW_MODE=index
+                export PUBLISH_URL=${self.publishUrl}
+                emacs --load ${
+                  ./publish-review.el
+                } --batch --eval '(progn (write-note-contexts "contexts") (publish-review-furniture))'
+              '';
+              installPhase = ''
+                mkdir -p $out/furniture
+                cp -R contexts $out/contexts
+                cp -R out/*.{html,xml} out/static $out/furniture/
+              '';
+            };
+
+            site = pkgs.symlinkJoin {
               name = "site";
+              paths = [ "${self'.packages.notebook-index}/furniture" ]
+                ++ lib.attrValues pages;
+            };
+
+            # The whole site in one go, without the index; for checking site against.
+            site-full = pkgs.stdenv.mkDerivation {
+              name = "site-full";
               src = self.publishSrc;
               buildInputs = [ self'.packages.buildEmacs ];
               buildPhase = ''
