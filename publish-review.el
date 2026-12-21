@@ -849,6 +849,15 @@ entries it cites."
           (or (org-element-property :language block) "")
           (org-export-format-code-default block info)))
 
+(defun substack-md-verse-block (_block contents _info)
+  "Verse as a blockquote with one paragraph per line.
+ox-md would hand verse to ox-html as raw HTML, which python-substack drops without a word, and it flattens markdown hard breaks into one line. Stanza breaks and indentation don't survive: a Substack blockquote has no way to show them."
+  (concat
+   (mapconcat (lambda (line) (concat "> " (string-trim line)))
+              (seq-remove #'string-blank-p (split-string contents "\n"))
+              "\n>\n")
+   "\n"))
+
 (defun substack-md-footnote-section (info)
   (mapconcat
    (pcase-lambda (`(,n ,_label ,def))
@@ -873,6 +882,7 @@ entries it cites."
     (latex-fragment . substack-md-latex-fragment)
     (latex-environment . substack-md-latex-environment)
     (src-block . substack-md-src-block)
+    (verse-block . substack-md-verse-block)
     (entity . ,(lambda (entity _contents _info) (org-element-property :utf-8 entity)))
     (footnote-reference
      . ,(lambda (ref _contents info)
